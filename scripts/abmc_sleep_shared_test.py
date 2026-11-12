@@ -232,10 +232,15 @@ def checks_pm(blob):
     return res
 
 
+def domain_id(dom):
+    """The component ID of a monitor data directory name, mon_L3_<id>."""
+    return dom[len("mon_L3_"):]
+
+
 def monitors(blob, name):
     """Hardware monitors used by one read, from the mpam_msmon_read kprobe."""
     v = field(blob, name) or ""
-    return re.findall(r"mon=(\d+) partid=(\d+)", v)
+    return re.findall(r"comp=(\d+) mon=(\d+) partid=(\d+)", v)
 
 
 def checks_shared(blob):
@@ -259,11 +264,13 @@ def checks_shared(blob):
 
     dom0 = after[0] if after else ""
     dom1 = after[1] if len(after) > 1 else ""
-    root = monitors(blob, f"TRACE-ROOT-{dom0}")
+    root = [(m, p) for c, m, p in monitors(blob, f"TRACE-ROOT-{dom0}")
+            if c == domain_id(dom0)]
     res.append(check("root reads monitor 0 on the first domain",
                      root and all(m == "0" and p == "0" for m, p in root), root))
     for d in (dom1, dom0):
-        g1 = [(m, p) for m, p in monitors(blob, f"TRACE-G1-{d}") if p == "1"]
+        g1 = [(m, p) for c, m, p in monitors(blob, f"TRACE-G1-{d}")
+              if p == "1" and c == domain_id(d)]
         res.append(check(f"g1 reads its own monitor 1 on {d}",
                          g1 and all(m == "1" for m, _ in g1), g1))
     return res
@@ -282,7 +289,7 @@ def checks_moveable(blob):
                      field(blob, "MOVE-RC") == "1", field(blob, "MOVE-RC")))
     v = field(blob, "LAST-CMD") or ""
     res.append(check("last_cmd_status reports the reason",
-                     "Changing parent control group not supported" in v, v))
+                     "Moving a MON group to a new CTRL_MON group is not supported" in v, v))
     return res
 
 
@@ -302,10 +309,12 @@ def checks_perdomain(blob):
 
     dom0 = doms[0] if doms else ""
     dom1 = doms[1] if len(doms) > 1 else ""
-    g1 = [(m, p) for m, p in monitors(blob, f"G1-TRACE-{dom0}") if p == "1"]
+    g1 = [(m, p) for c, m, p in monitors(blob, f"G1-TRACE-{dom0}")
+          if p == "1" and c == domain_id(dom0)]
     res.append(check(f"g1 reads its counter 1 monitor on {dom0}",
                      g1 and all(m == "1" for m, _ in g1), g1))
-    g1 = [(m, p) for m, p in monitors(blob, f"G1-TRACE-{dom1}") if p == "1"]
+    g1 = [(m, p) for c, m, p in monitors(blob, f"G1-TRACE-{dom1}")
+          if p == "1" and c == domain_id(dom1)]
     res.append(check(f"g1 reads its counter 0 monitor on {dom1}",
                      g1 and all(m == "0" for m, _ in g1), g1))
     return res
