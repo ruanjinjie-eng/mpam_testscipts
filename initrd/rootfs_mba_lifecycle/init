@@ -1,10 +1,11 @@
 #!/bin/sh
-# Verify the counter assignment state across mounts:
-# the user may disable auto assignment while the software controller is
-# not in use; mounting with mba_MBps makes the architecture use resctrl's
-# default assignment mode, so the assignment files are not accessible and
-# a write of 0 must fail; unmounting must leave the value the user chose
-# before the mount untouched.
+# Verify the counter assignment state across mounts: the mode is switchable,
+# so "default" gives every group one of the counters and caps the groups;
+# the user may disable auto assignment while the software controller is not
+# in use; mounting with mba_MBps switches to resctrl's default assignment
+# mode, so the assignment files are not accessible and a write of 0 must
+# fail, and the mode cannot be switched back while the controller is enabled;
+# unmounting must leave the value the user chose before the mount untouched.
 /bin/busybox --install -s /bin 2>/dev/null
 mount -t proc proc /proc
 mount -t sysfs sys /sys
@@ -14,6 +15,23 @@ R=/sys/fs/resctrl
 mkdir -p $R
 res() { echo "MBAP-TEST: $1"; }
 RESULT=FAIL
+
+# 0. Plain mount: switch the counter assignment mode. In "default" mode
+#    every monitoring group gets one of the counters, the CLOSIDs/RMIDs are
+#    capped to the number of counters, and a group's event can be read.
+#    Switching back to "mbm_event" restores the numbers.
+mount -t resctrl resctrl $R || { res "plain_mount0_failed"; res "RESULT=$RESULT"; echo "=== MARKER:DONE ==="; sleep 3600; }
+res "step0_mode=[$(cat $R/info/L3_MON/mbm_assign_mode 2>/dev/null | tr '\n' ',')]"
+echo default > $R/info/L3_MON/mbm_assign_mode 2>/dev/null
+res "step0_default_ids=$(cat $R/info/L3/num_closids 2>/dev/null)/$(cat $R/info/L3_MON/num_rmids 2>/dev/null)"
+res "step0_default_mode=[$(cat $R/info/L3_MON/mbm_assign_mode 2>/dev/null | tr '\n' ',')]"
+mkdir $R/g1 2>/dev/null
+res "step0_g1_mbm=$(cat $R/g1/mon_data/mon_L3_*/mbm_total_bytes 2>/dev/null)"
+rmdir $R/g1 2>/dev/null
+echo mbm_event > $R/info/L3_MON/mbm_assign_mode 2>/dev/null
+res "step0_event_ids=$(cat $R/info/L3/num_closids 2>/dev/null)/$(cat $R/info/L3_MON/num_rmids 2>/dev/null)"
+res "step0_event_mode=[$(cat $R/info/L3_MON/mbm_assign_mode 2>/dev/null | tr '\n' ',')]"
+umount $R
 
 # 1. Plain mount: the user disables the auto assignment.
 mount -t resctrl resctrl $R || { res "plain_mount_failed"; res "RESULT=$RESULT"; echo "=== MARKER:DONE ==="; sleep 3600; }
@@ -57,6 +75,13 @@ else
   res "step2_read_mbm_L3_assignments=EINVAL"
 fi
 rmdir $R/g1 2>/dev/null
+# The controller measures every monitoring group, so the mode cannot be
+# switched back while it is enabled.
+if echo mbm_event > $R/info/L3_MON/mbm_assign_mode 2>/dev/null; then
+  res "step2_switch_back=ALLOWED"
+else
+  res "step2_switch_back=REFUSED"
+fi
 umount $R
 
 # 3. Plain mount again: the value the user chose before must be preserved.
