@@ -16,6 +16,8 @@ if ! mount -t resctrl resctrl $R -o mba_MBps; then
   echo "MBAP-TEST: mount_failed status=[$(cat $R/info/last_cmd_status 2>/dev/null)]"
   if mount -t resctrl resctrl $R; then
     echo "MBAP-TEST: plain_mount_ok"
+    echo "MBAP-TEST: plain_num_closids=$(cat $R/info/L3/num_closids 2>/dev/null)"
+    echo "MBAP-TEST: plain_num_rmids=$(cat $R/info/L3_MON/num_rmids 2>/dev/null)"
   else
     echo "MBAP-TEST: plain_mount_failed"
   fi
