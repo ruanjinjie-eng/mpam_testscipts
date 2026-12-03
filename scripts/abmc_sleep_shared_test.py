@@ -35,6 +35,13 @@ L3 per cluster, so two L3 monitor domains, 8 assignable counters each.
     monitor of its own counter (1 and 0), which the driver selected from
     the counter ID resctrl passed.
 
+--case perdomain_cdp (initrd/rootfs_abmc_perdomain_cdp)
+    The same sequence mounted with -o cdp. Each counter maps to a code
+    and a data monitor, so counter 1 on the first domain reads code
+    monitor 3 and data monitor 2, and counter 0 on the second domain
+    reads code monitor 1 and data monitor 0. g1 has CLOSID 1: the code
+    reads carry PARTID 3 and the data reads PARTID 2.
+
 Requires QEMU with pmg-max=1 and MBWU monitors (mpam-upstream-v4-split)
 and a kernel with CONFIG_KPROBE_EVENTS, CONFIG_HIBERNATION and
 CONFIG_PM_DEBUG.
@@ -320,11 +327,44 @@ def checks_perdomain(blob):
     return res
 
 
+def checks_perdomain_cdp(blob):
+    res = []
+    res.append(check("resctrl -o cdp mount", "MOUNT-OK" in blob))
+    cntrs = field(blob, "NUM-MBM-CNTRS") or ""
+    res.append(check("CDP halves the counters to four per domain",
+                     len(re.findall(r"=4\b", cntrs)) == 2, cntrs))
+    doms = (field(blob, "DOMS") or "").split()
+    res.append(check("two monitor domains", len(doms) == 2, " ".join(doms)))
+    v = field(blob, "ROOT-AFTER") or ""
+    res.append(check("root keeps its counter on the first domain only",
+                     v.count("=e") == 1 and v.count("=_") == 1, v))
+    v = field(blob, "G1-AFTER") or ""
+    res.append(check("g1 assigned on both domains",
+                     len(re.findall(r"\d+=e", v)) == 2, v))
+    res.append(check("kprobe on mpam_msmon_read registered",
+                     field(blob, "KPROBE-RC") == "0", field(blob, "KPROBE-RC")))
+
+    dom0 = doms[0] if doms else ""
+    dom1 = doms[1] if len(doms) > 1 else ""
+    # g1 has CLOSID 1, so code reads PARTID 3 and data reads PARTID 2.
+    # Counter 1 on dom0 uses code monitor 3 and data monitor 2; counter 0
+    # on dom1 uses code monitor 1 and data monitor 0.
+    for dom, cdp_type, partid, mon in (
+            (dom0, "code", "3", "3"), (dom0, "data", "2", "2"),
+            (dom1, "code", "3", "1"), (dom1, "data", "2", "0")):
+        hits = [(m, p) for c, m, p in monitors(blob, f"G1-TRACE-{dom}")
+                if p == partid and c == domain_id(dom)]
+        res.append(check(f"g1 {cdp_type} reads monitor {mon} on {dom}",
+                         hits and all(m == mon for m, _ in hits), hits))
+    return res
+
+
 CASES = {
     "pm": ("rootfs_abmc_pm", checks_pm),
     "shared": ("rootfs_abmc_shared", checks_shared),
     "moveable": ("rootfs_abmc_moveable", checks_moveable),
     "perdomain": ("rootfs_abmc_perdomain", checks_perdomain),
+    "perdomain_cdp": ("rootfs_abmc_perdomain_cdp", checks_perdomain_cdp),
 }
 
 
