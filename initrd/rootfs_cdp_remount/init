@@ -1,0 +1,71 @@
+#!/bin/sh
+# CDP remount and limbo RMIDs, plus MON group move rejection.
+# 32 PARTIDs, 2 PMGs: CDP off -> 32 CLOSIDs, CDP on -> 16 CLOSIDs.
+/bin/busybox --install -s /bin 2>/dev/null
+mkdir -p /proc /sys /dev /tmp
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+echo "=== MARKER:USERSPACE-UP ==="
+R=/sys/fs/resctrl
+mkdir -p $R
+T() { echo "CDP-TEST: $*"; }
+errs() { dmesg | grep -cE "error irq|MPAM disabled"; }
+
+mount -t resctrl resctrl $R || { T "mount FAIL"; echo "=== MARKER:DONE ==="; sleep 3600; }
+NCL=$(cat $R/info/L3/num_closids)
+T "nocdp num_closids=$NCL num_rmids=$(cat $R/info/L3_MON/num_rmids)"
+
+# Case C: same CDP state across the remount keeps the RMIDs in limbo.
+i=1; while [ $i -lt $NCL ]; do mkdir $R/g$i || T "mkdir g$i FAIL"; i=$((i+1)); done
+i=1; while [ $i -lt $NCL ]; do rmdir $R/g$i; i=$((i+1)); done
+umount $R
+sleep 3
+mount -t resctrl resctrl $R && T "C remount OK"
+mkdir $R/g1 && T "C mkdir g1 OK"
+if mkdir $R/g1/mon_groups/m 2>/tmp/e; then T "C same-state limbo=released"; else T "C same-state limbo=kept err=$(cat /tmp/e)"; fi
+rmdir $R/g1/mon_groups/m 2>/dev/null; rmdir $R/g1
+umount $R
+sleep 3
+
+# Case A: freed with CDP off, mounted with CDP on.
+E0=$(errs)
+mount -t resctrl resctrl $R -o cdp && T "A cdp mount OK num_closids=$(cat $R/info/L3DATA/num_closids)"
+sleep 5
+cat $R/mon_data/mon_L3_*/llc_occupancy >/dev/null 2>&1
+E1=$(errs)
+[ "$E1" = "$E0" ] && T "A off->on errirq=none" || T "A off->on errirq=$((E1-E0))"
+mkdir $R/c1 && mkdir $R/c1/mon_groups/m && T "A mkdir after release OK" || T "A mkdir after release FAIL"
+rmdir $R/c1/mon_groups/m 2>/dev/null; rmdir $R/c1 2>/dev/null
+
+# Case B: freed with CDP on, mounted with CDP off.
+NCD=$(cat $R/info/L3DATA/num_closids)
+i=1; while [ $i -lt $NCD ]; do mkdir $R/c$i; i=$((i+1)); done
+i=1; while [ $i -lt $NCD ]; do rmdir $R/c$i; i=$((i+1)); done
+umount $R
+sleep 3
+mount -t resctrl resctrl $R && T "B nocdp mount OK"
+sleep 5
+E2=$(errs)
+[ "$E2" = "$E1" ] && T "B on->off errirq=none" || T "B on->off errirq=$((E2-E1))"
+# Every CLOSID has one free PMG left for a MON group unless limbo kept one.
+fail=0; i=1
+while [ $i -lt $NCL ]; do
+  mkdir $R/g$i 2>/dev/null && { mkdir $R/g$i/mon_groups/m 2>/dev/null || fail=$((fail+1)); }
+  i=$((i+1))
+done
+[ $fail = 0 ] && T "B on->off limbo=released" || T "B on->off limbo=kept fails=$fail"
+i=1; while [ $i -lt $NCL ]; do rmdir $R/g$i/mon_groups/m 2>/dev/null; rmdir $R/g$i 2>/dev/null; i=$((i+1)); done
+
+# MON group move and rename, on a mount that released the limbo RMIDs.
+umount $R
+mount -t resctrl resctrl $R -o cdp || T "move mount FAIL"
+T "moveable_mon_group=$(cat $R/info/moveable_mon_group 2>/dev/null || echo none)"
+mkdir -p $R/g2 $R/g3 || T "mkdir g2 g3 FAIL"
+mkdir $R/g2/mon_groups/a
+if mv $R/g2/mon_groups/a $R/g3/mon_groups/a 2>/tmp/e; then T "move=allowed"; else T "move=rejected err=$(cat /tmp/e | tr '\n' ' ') status=$(cat $R/info/last_cmd_status)"; fi
+mv $R/g2/mon_groups/a $R/g2/mon_groups/b && [ -d $R/g2/mon_groups/b ] && T "rename=OK" || T "rename=FAIL"
+T "mpam_disabled=$(dmesg | grep -c 'MPAM disabled')"
+dmesg | grep -iE "mpam|resctrl" | tail -15 | sed 's/^/DMESG: /'
+echo "=== MARKER:DONE ==="
+sleep 3600
