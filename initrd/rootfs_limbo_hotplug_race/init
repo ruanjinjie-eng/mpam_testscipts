@@ -1,0 +1,149 @@
+#!/bin/sh
+# t5: limbo handler vs unmount and CPU hotplug (sashiko 5/8 scenario).
+#
+# The bug: the limbo worker could stay queued/running across the unmount.
+# A mount re-queued it with delay 0 while it could still be running on the
+# old CPU's worker pool. __queue_work() redirects the requeue back to that
+# pool (non-reentrancy), while cqm_setup_limbo_handler() had already
+# overwritten d->cqm_work_cpu with a newly picked CPU. Offlining the CPU
+# that actually runs the work then misses the cancel in
+# resctrl_offline_cpu() (cpu != d->cqm_work_cpu), the pool gets unbounded
+# and the worker exits on !is_percpu_thread() without rescheduling.
+# add_rmid_to_limbo() only arms the worker when the domain has no busy
+# RMID, so the domain can stay without a worker forever.
+#
+# The fix drains the worker at the end of the unmount (rdtgroup_mutex
+# dropped, cpus_read_lock held, mount/unmount serialized), so nothing is
+# left queued or running for the next mount to trip over.
+#
+# Part A checks the invariant directly: the unmount's own teardown frees
+# the groups' RMIDs and arms the handler with a one second delay, so
+# without the drain a cqm_handle_limbo execution still shows up after the
+# unmount returns. With the drain there are none: the trace buffer is
+# cleared after umount returns and the workqueue tracepoint is counted for
+# three seconds while resctrl stays unmounted.
+#
+# Part B puts every allocatable RMID in limbo, churns mount/unmount while
+# toggling CPU 1 online/offline, and asserts that the handler still polls
+# (mon_llc_occupancy_limbo tracepoint) and still drains: after the default
+# group's PARTID is shrunk to one portion (1MiB < 2MiB threshold) a new
+# monitor group can be created. A stalled worker leaves the mkdir at
+# -EBUSY forever.
+#
+# Note: mount -o cdp churn together with CPU hotplug crashes this tree in
+# the MPAM driver (mpam_resctrl_get_domain_from_cpu(), NULL ctrl_comp),
+# unrelated to this series (no driver file changes between v8 and v9).
+# The race does not need CDP, so plain mounts are used.
+/bin/busybox --install -s /bin 2>/dev/null
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+echo "=== MARKER:USERSPACE-UP ==="
+
+mkdir -p /sys/kernel/tracing
+mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null
+if [ -e /sys/kernel/tracing/events/resctrl/mon_llc_occupancy_limbo/enable ]; then
+  echo 1 > /sys/kernel/tracing/events/resctrl/mon_llc_occupancy_limbo/enable
+  echo "T5: resctrl tracepoint enabled"
+else
+  echo "T5: resctrl tracepoint MISSING"
+fi
+if [ -e /sys/kernel/tracing/events/workqueue/workqueue_execute_start/enable ]; then
+  echo 1 > /sys/kernel/tracing/events/workqueue/workqueue_execute_start/enable
+  echo "T5: workqueue tracepoint enabled"
+else
+  echo "T5: workqueue tracepoint MISSING"
+fi
+
+mkdir -p /sys/fs/resctrl
+
+# Put every allocatable RMID in limbo: ctrl groups and monitor groups under
+# them take one RMID per CLOSID; the default group's monitor group takes
+# (CLOSID 0, RMID 1). Removing them on unmount leaves them in limbo.
+mount -t resctrl resctrl /sys/fs/resctrl && echo "T5-MOUNT1-OK" || echo "T5-MOUNT1-FAIL"
+NC=$(cat /sys/fs/resctrl/info/L3/num_closids 2>/dev/null)
+NR=$(cat /sys/fs/resctrl/info/L3_MON/num_rmids 2>/dev/null)
+TWO_RMIDS=0
+if [ "$NR" -gt "$NC" ]; then TWO_RMIDS=1; fi
+echo "T5: closids=$NC rmids=$NR two-rmids-per-closid=$TWO_RMIDS"
+i=1
+while [ "$i" -lt "$NC" ]; do
+  mkdir /sys/fs/resctrl/g$i 2>/dev/null
+  if [ "$TWO_RMIDS" = 1 ]; then
+    mkdir /sys/fs/resctrl/g$i/mon_groups/m$i 2>/dev/null
+  fi
+  i=$((i+1))
+done
+if [ "$TWO_RMIDS" = 1 ]; then
+  mkdir /sys/fs/resctrl/mon_groups/m0 2>/dev/null
+fi
+echo "T5: ctrl groups=$(ls -d /sys/fs/resctrl/g* 2>/dev/null | wc -l)"
+
+# Part A: after umount returns, no limbo worker may execute (the unmount
+# armed one with a 1s delay through its teardown).
+umount /sys/fs/resctrl && echo "T5-UMOUNT1-OK" || echo "T5-UMOUNT1-FAIL"
+: > /sys/kernel/tracing/trace
+sleep 3
+execs=$(grep -c "cqm_handle_limbo" /sys/kernel/tracing/trace 2>/dev/null)
+echo "T5-WORK-AFTER-UMOUNT=$execs (want 0)"
+
+# Part B: churn mount/unmount while toggling CPU 1, then assert the handler
+# is still alive and still drains.
+(
+  i=0
+  while [ "$i" -lt 12 ]; do
+    echo 0 > /sys/devices/system/cpu/cpu1/online 2>/dev/null
+    echo 1 > /sys/devices/system/cpu/cpu1/online 2>/dev/null
+    i=$((i+1))
+  done
+) &
+TOGGLE=$!
+m=0
+i=0
+while [ "$i" -lt 8 ]; do
+  if mount -t resctrl resctrl /sys/fs/resctrl 2>/dev/null; then
+    m=$((m+1)); umount /sys/fs/resctrl 2>/dev/null
+  fi
+  i=$((i+1))
+done
+wait $TOGGLE
+echo 1 > /sys/devices/system/cpu/cpu1/online 2>/dev/null
+echo "T5-CHURN-MOUNTS=$m/8 cpu-online=$(cat /sys/devices/system/cpu/online 2>/dev/null)"
+
+: > /sys/kernel/tracing/trace
+mount -t resctrl resctrl /sys/fs/resctrl && echo "T5-MOUNT-FINAL-OK" || echo "T5-MOUNT-FINAL-FAIL"
+i=0
+while [ "$i" -lt 4 ]; do
+  echo 0 > /sys/devices/system/cpu/cpu1/online 2>/dev/null
+  sleep 1
+  echo 1 > /sys/devices/system/cpu/cpu1/online 2>/dev/null
+  i=$((i+1))
+done
+echo "T5: final cpu-online=$(cat /sys/devices/system/cpu/online 2>/dev/null)"
+
+echo 2097152 > /sys/fs/resctrl/info/L3_MON/max_threshold_occupancy
+DID=$(sed -n 's/^[ ]*L3:\([0-9]*\)=.*/\1/p' /sys/fs/resctrl/schemata | head -1)
+echo "T5: L3 domain id=$DID"
+echo "L3:$DID=1" > /sys/fs/resctrl/schemata && echo "T5-L3-WRITE-OK" || echo "T5-L3-WRITE-FAIL"
+if [ "$TWO_RMIDS" = 1 ]; then
+  n=0
+  r=NONE
+  while [ "$n" -lt 15 ]; do
+    n=$((n+1))
+    if mkdir /sys/fs/resctrl/mon_groups/m1 2>/dev/null; then r="OK-AT-TRY-$n"; break; fi
+    sleep 1
+  done
+  echo "T5-MONGROUP-AFTER-RACE=$r [$(cat /sys/fs/resctrl/info/last_cmd_status 2>/dev/null)]"
+  if [ -d /sys/fs/resctrl/mon_groups/m1 ]; then
+    echo "T5: m1 occ=$(cat /sys/fs/resctrl/mon_groups/m1/mon_data/mon_L3_*/llc_occupancy 2>/dev/null)"
+  fi
+else
+  # With one RMID per CLOSID the default group holds the CLOSID 0 RMID
+  # for its lifetime, so there is nothing to drain and re-allocate.
+  echo "T5-MONGROUP-AFTER-RACE=SKIP-ONE-RMID-PER-CLOSID"
+fi
+ev=$(grep -c "mon_llc_occupancy_limbo" /sys/kernel/tracing/trace 2>/dev/null)
+echo "T5-LIMBO-TRACE-EVENTS=$ev"
+echo "T5-DONE"
+echo "=== MARKER:DONE ==="
+sleep 600
